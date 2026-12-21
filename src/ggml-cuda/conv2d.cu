@@ -113,14 +113,15 @@ static void conv2d_cuda(const float * X_D, const T * K_D, float * Y_D, const con
 }
 
 static __global__ void
-conv2d_pad_f16(const float * input, half * output, int iw, int ih, int pw, int ph, int px, int py, int total) {
+conv2d_pad_f16(const float * input, half * output, int iw, int ih, int pw, int ph, int px, int py, int total,
+               float scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) {
         return;
     }
     const int x = i % pw - px, y = i / pw % ph - py, nc = i / (pw * ph);
     output[i] = __float2half(
-        (unsigned) x < (unsigned) iw && (unsigned) y < (unsigned) ih ? input[(nc * ih + y) * iw + x] : 0.0f);
+        (unsigned) x < (unsigned) iw && (unsigned) y < (unsigned) ih ? scale * input[(nc * ih + y) * iw + x] : 0.0f);
 }
 
 template <int KW, int KH, bool use_mma>
@@ -128,7 +129,8 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
                                                 const half * __restrict__ weight,
                                                 float * __restrict__ output,
                                                 const conv_params P,
-                                                const int         split_k) {
+                                                const int         split_k,
+                                                const float       out_scale) {
     using namespace ggml_cuda_mma;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nthreads  = 4 * warp_size;
@@ -267,7 +269,7 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
                     const int co  = m0 + wm + 16 * i + c[i][j].get_i(l);
                     const int pos = n0 + wn + 16 * j + c[i][j].get_j(l);
                     if (co < oc && pos < ow * oh) {
-                        output[(int64_t(blockIdx.z) * oc + co) * ow * oh + pos] = c[i][j].x[l];
+                        output[(int64_t(blockIdx.z) * oc + co) * ow * oh + pos] = out_scale * c[i][j].x[l];
                     }
                 }
             }
@@ -280,7 +282,7 @@ static __global__ void conv2d_implicit_gemm_f16(const half * __restrict__ input,
             for (int j = 0; j < RN; ++j) {
                 const int co = m0 + simt_m + i, pos = n0 + simt_n + j;
                 if (co < oc && pos < ow * oh) {
-                    output[(int64_t(blockIdx.z) * oc + co) * ow * oh + pos] = c_simt[i][j];
+                    output[(int64_t(blockIdx.z) * oc + co) * ow * oh + pos] = out_scale * c_simt[i][j];
                 }
             }
         }
@@ -311,15 +313,16 @@ static void conv2d_launch_implicit_gemm(const half *        input,
                                         float *             output,
                                         const conv_params & params,
                                         int                 split_k,
+                                        float               out_scale,
                                         dim3                grid,
                                         dim3                block,
                                         cudaStream_t        stream) {
     if (params.KW == 3 && params.KH == 3) {
-        conv2d_implicit_gemm_f16<3, 3, use_mma><<<grid, block, 0, stream>>>(input, weight, output, params, split_k);
+        conv2d_implicit_gemm_f16<3, 3, use_mma><<<grid, block, 0, stream>>>(input, weight, output, params, split_k, out_scale);
     } else if (params.KW == 1 && params.KH == 1) {
-        conv2d_implicit_gemm_f16<1, 1, use_mma><<<grid, block, 0, stream>>>(input, weight, output, params, split_k);
+        conv2d_implicit_gemm_f16<1, 1, use_mma><<<grid, block, 0, stream>>>(input, weight, output, params, split_k, out_scale);
     } else {
-        conv2d_implicit_gemm_f16<0, 0, use_mma><<<grid, block, 0, stream>>>(input, weight, output, params, split_k);
+        conv2d_implicit_gemm_f16<0, 0, use_mma><<<grid, block, 0, stream>>>(input, weight, output, params, split_k, out_scale);
     }
 }
 
@@ -358,6 +361,13 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     // No cwhn
     GGML_ASSERT(p[6] == false);
+    // sd.cpp stores an optional input scale in slot 7 to keep large activations within the FP16 range.
+    // The result is unscaled before it is written, so paths that compute in F32 can ignore it.
+    float in_scale;
+    memcpy(&in_scale, p + 7, sizeof(float));
+    if (in_scale == 0.0f) {
+        in_scale = 1.0f;
+    }
 
     const int64_t IW = input->ne[0];   // input_w
     const int64_t IH = input->ne[1];   // input_h
@@ -396,15 +406,15 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         ggml_cuda_pool_alloc<half> x_half(ctx.pool(), padded_total);
         // Match im2col's F16 input precision, but expand patches only in shared memory and accumulate in F32.
-        if (PD_X == 0 && PD_Y == 0) {
+        if (PD_X == 0 && PD_Y == 0 && in_scale == 1.0f) {
             ggml_get_to_fp16_cuda(input->type)(X_D, x_half.get(), padded_total, st);
         } else {
             conv2d_pad_f16<<<(padded_total + 255) / 256, 256, 0, st>>>(X_D, x_half.get(), int(IW), int(IH), pw, ph,
-                                                                       PD_X, PD_Y, padded_total);
+                                                                       PD_X, PD_Y, padded_total, in_scale);
         }
         const conv_params padded_params = { pw, ph, OW, OH, KW, KH, ST_X, ST_Y, 0, 0, DL_X, DL_Y, IC, OC, B, total };
         if (use_blas) {
-            const float    alpha = 1.0f, beta = 0.0f;
+            const float    alpha = 1.0f / in_scale, beta = 0.0f;
             const int      positions = int(OW * OH);
             cublasHandle_t cublas_h  = ctx.cublas_handle();
             for (int n = 0; n < B; ++n) {
@@ -426,11 +436,11 @@ void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const dim3                  block(device.warp_size, 4);
         const dim3 grid(unsigned((OW * OH + 63) / 64), unsigned((OC + 63) / 64), unsigned(B * split_k));
         if (use_mma) {
-            conv2d_launch_implicit_gemm<true>(x_half.get(), (const half *) K_D, result, padded_params, split_k, grid,
-                                              block, st);
+            conv2d_launch_implicit_gemm<true>(x_half.get(), (const half *) K_D, result, padded_params, split_k,
+                                              1.0f / in_scale, grid, block, st);
         } else {
-            conv2d_launch_implicit_gemm<false>(x_half.get(), (const half *) K_D, result, padded_params, split_k, grid,
-                                               block, st);
+            conv2d_launch_implicit_gemm<false>(x_half.get(), (const half *) K_D, result, padded_params, split_k,
+                                               1.0f / in_scale, grid, block, st);
         }
         if (split_k > 1) {
             conv2d_reduce_split_k<<<(total + 255) / 256, 256, 0, st>>>(result, Y_D, int(total), int(OC * OW * OH),
